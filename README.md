@@ -20,7 +20,7 @@ rtt min/avg/max/mdev = 45.024/52.487/60.728/5.851 ms, jitter 5.235 ms
 
 ## Features
 
-- IPv4 and IPv6 (`-4` / `-6`), hostnames or literals (`[::1]` works too)
+- IPv4 and IPv6 (`-4` / `-6`), hostnames or literals (`[::1]` and link-local `fe80::1%eth0` work too)
 - Count, interval, per-reply timeout, overall deadline, payload size, TTL / hop limit, TOS / DSCP
 - Source address (`-S`) and interface binding (`-I`)
 - Colour-coded RTTs, loss and errors (respects `NO_COLOR`, `--color`)
@@ -29,6 +29,8 @@ rtt min/avg/max/mdev = 45.024/52.487/60.728/5.851 ms, jitter 5.235 ms
 - `Ctrl-\` prints running statistics without stopping
 - Final stats: min / avg / max / mdev **and jitter**
 - Probes still in flight when you hit Ctrl-C aren't counted as lost
+- RTT is measured with kernel receive timestamps when the system provides them
+- Works in pipes: `larping host | head -n 5` exits when `head` does
 
 ## Install
 
@@ -107,15 +109,18 @@ src/
 ├── icmp/
 │   ├── packet.rs  echo request builder and reply/error parser (pure, fuzz-tested)
 │   └── socket.rs  DGRAM → RAW fallback, socket options
-├── pinger.rs      async send/recv/timeout loop
+├── pinger.rs      async send/recv/timeout loop (I/O only)
+├── tracker.rs     probes in flight: replies, duplicates, timeouts (pure, unit-tested)
 ├── stats.rs       streaming statistics (Welford)
 └── output.rs      coloured ping-style output
 ```
 
 - `#![forbid(unsafe_code)]`. The socket comes from `socket2` and is driven as a
-  `tokio::net::UdpSocket`; `sendto`/`recvfrom` work on any datagram fd.
-- The hot path doesn't allocate. The receive buffer, the in-flight ring and the
-  payload checksum are set up once, so each probe only stamps two fields and an
+  `tokio::net::UdpSocket`; `sendto` and `recvmsg` (through `nix`) work on any
+  datagram fd. `recvmsg` also gives us kernel timestamps and, on Linux, the
+  reply TTL on unprivileged sockets.
+- The hot path doesn't allocate. The receive buffers, the in-flight ring and the
+  message checksum are set up once, so each probe only stamps two fields and an
   O(1) checksum.
 - Replies are matched by source address, echo id, sequence slot **and** a random
   per-process payload token, so several concurrent pings never mix up their replies.

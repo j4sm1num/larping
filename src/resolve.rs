@@ -1,76 +1,55 @@
 //! Hostname resolution.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::error::Error;
+use crate::icmp::Family;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FamilyPref {
-    Any,
-    V4,
-    V6,
-}
-
-impl FamilyPref {
-    fn accepts(self, ip: &IpAddr) -> bool {
-        match self {
-            FamilyPref::Any => true,
-            FamilyPref::V4 => ip.is_ipv4(),
-            FamilyPref::V6 => ip.is_ipv6(),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            FamilyPref::V6 => "IPv6",
-            _ => "IPv4",
-        }
-    }
-}
-
-/// Resolves `host` to a single address, honouring the family preference.
+/// Resolves `host` to one address, of the given `family` if there is one.
 ///
-/// IP literals (including bracketed IPv6 like `[::1]`) skip DNS entirely.
-/// For names, the system resolver's ordering (RFC 6724) is respected.
-pub async fn resolve(host: &str, pref: FamilyPref) -> Result<IpAddr, Error> {
-    let literal = host
+/// Returns a `SocketAddr` (port 0) and not just an IP, so link-local
+/// addresses keep their scope (`fe80::1%eth0`). IP literals, `[::1]`
+/// included, skip DNS. For names we go with the system resolver's order
+/// (RFC 6724).
+pub async fn resolve(host: &str, family: Option<Family>) -> Result<SocketAddr, Error> {
+    let name = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
+    let wanted = |addr: &SocketAddr| family.is_none_or(|f| Family::of(addr.ip()) == f);
 
-    if let Ok(ip) = literal.parse::<IpAddr>() {
-        let ip = canonical(ip);
-        return if pref.accepts(&ip) {
-            Ok(ip)
-        } else {
-            Err(Error::NoAddress {
+    let found = if let Ok(ip) = name.parse::<IpAddr>() {
+        Some(canonical(SocketAddr::new(ip, 0))).filter(wanted)
+    } else {
+        // `fe80::1%en0` doesn't parse as an `IpAddr`, but getaddrinfo knows
+        // what to do with the `%scope` part.
+        tokio::net::lookup_host((name, 0))
+            .await
+            .map_err(|source| Error::Resolve {
                 host: host.to_owned(),
-                family: pref.name(),
-            })
-        };
-    }
+                source,
+            })?
+            .map(canonical)
+            .find(wanted)
+    };
 
-    let addrs = tokio::net::lookup_host((host, 0))
-        .await
-        .map_err(|source| Error::Resolve {
-            host: host.to_owned(),
-            source,
-        })?;
-
-    addrs
-        .map(|sa| canonical(sa.ip()))
-        .find(|ip| pref.accepts(ip))
-        .ok_or_else(|| Error::NoAddress {
-            host: host.to_owned(),
-            family: pref.name(),
-        })
+    found.ok_or_else(|| {
+        let host = host.to_owned();
+        match family {
+            Some(family) => Error::NoAddress { host, family },
+            None => Error::NoAddresses { host },
+        }
+    })
 }
 
 /// `::ffff:1.2.3.4` is really an IPv4 address; ping it as one.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        v4 => v4,
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), 0),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
     }
 }
 
@@ -81,19 +60,35 @@ mod tests {
     #[tokio::test]
     async fn literals() {
         assert_eq!(
-            resolve("127.0.0.1", FamilyPref::Any).await.unwrap(),
+            resolve("127.0.0.1", None).await.unwrap().ip(),
             IpAddr::from([127, 0, 0, 1])
         );
-        assert!(resolve("[::1]", FamilyPref::V6).await.unwrap().is_ipv6());
-        assert!(
-            resolve("::ffff:10.0.0.1", FamilyPref::Any)
-                .await
-                .unwrap()
-                .is_ipv4()
-        );
+        assert!(resolve("[::1]", Some(Family::V6)).await.unwrap().is_ipv6());
+        assert!(resolve("::ffff:10.0.0.1", None).await.unwrap().is_ipv4());
         assert!(matches!(
-            resolve("::1", FamilyPref::V4).await,
-            Err(Error::NoAddress { .. })
+            resolve("::1", Some(Family::V4)).await,
+            Err(Error::NoAddress {
+                family: Family::V4,
+                ..
+            })
         ));
+    }
+
+    #[tokio::test]
+    async fn link_local_keeps_its_scope() {
+        let loopback = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        for host in [
+            format!("fe80::1%{loopback}"),
+            format!("[fe80::1%{loopback}]"),
+        ] {
+            match resolve(&host, None).await.unwrap() {
+                SocketAddr::V6(addr) => assert_ne!(addr.scope_id(), 0, "{host}"),
+                other => panic!("unexpected {other}"),
+            }
+        }
     }
 }

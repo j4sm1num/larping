@@ -5,6 +5,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::Family;
+
 pub const ICMP_HEADER_LEN: usize = 8;
 /// Every probe payload starts with this many bytes of per-process token.
 pub const TOKEN_LEN: usize = 8;
@@ -26,25 +28,14 @@ const IPV6_HEADER_LEN: usize = 40;
 const NEXT_HEADER_ICMPV6: u8 = 58;
 const PROTO_ICMP: u8 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    V4,
-    V6,
-}
-
-impl Family {
-    pub fn of(ip: &IpAddr) -> Self {
-        if ip.is_ipv4() { Family::V4 } else { Family::V6 }
-    }
-}
-
-/// A reusable echo-request buffer. Only the sequence number and checksum
-/// change between probes, so the payload's checksum contribution is computed
-/// once up front and each [`build`](Self::build) is O(1).
+/// Echo request buffer that gets reused for every probe. Only seq and the
+/// checksum change, so we sum up everything else once and
+/// [`build`](Self::build) is O(1).
 pub struct EchoRequest {
     buf: Box<[u8]>,
     family: Family,
-    payload_sum: u32,
+    /// Checksum sum of the message with seq and checksum set to zero.
+    base_sum: u16,
 }
 
 impl EchoRequest {
@@ -60,15 +51,15 @@ impl EchoRequest {
 
         let payload = &mut buf[ICMP_HEADER_LEN..];
         payload[..TOKEN_LEN].copy_from_slice(&token);
-        for (i, b) in payload[TOKEN_LEN..].iter_mut().enumerate() {
-            *b = (i % 256) as u8;
+        for (b, i) in payload[TOKEN_LEN..].iter_mut().zip((0..=u8::MAX).cycle()) {
+            *b = i;
         }
-        let payload_sum = sum_words(payload);
+        let base_sum = fold(sum_words(&buf));
 
         Self {
             buf,
             family,
-            payload_sum,
+            base_sum,
         }
     }
 
@@ -79,13 +70,7 @@ impl EchoRequest {
             // The kernel always computes ICMPv6 checksums (they cover a
             // pseudo-header with addresses we may not know yet).
             Family::V6 => 0,
-            Family::V4 => {
-                let id = u16::from_be_bytes([self.buf[4], self.buf[5]]);
-                let header = u32::from(u16::from_be_bytes([self.buf[0], self.buf[1]]))
-                    + u32::from(id)
-                    + u32::from(seq);
-                !fold(header + self.payload_sum)
-            }
+            Family::V4 => !fold(u64::from(self.base_sum) + u64::from(seq)),
         };
         self.buf[2..4].copy_from_slice(&checksum.to_be_bytes());
         &self.buf
@@ -143,6 +128,10 @@ impl IcmpError {
             }
             (Family::V6, V6_DEST_UNREACH, 3) => "Destination unreachable: Address unreachable",
             (Family::V6, V6_DEST_UNREACH, 4) => "Destination unreachable: Port unreachable",
+            (Family::V6, V6_DEST_UNREACH, 5) => {
+                "Destination unreachable: Source address failed ingress/egress policy"
+            }
+            (Family::V6, V6_DEST_UNREACH, 6) => "Destination unreachable: Reject route",
             (Family::V6, V6_DEST_UNREACH, _) => "Destination unreachable",
             (Family::V6, V6_PACKET_TOO_BIG, _) => "Packet too big",
             (Family::V6, V6_TIME_EXCEEDED, 0) => "Time exceeded: Hop limit",
@@ -266,22 +255,23 @@ fn be16(buf: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([buf[at], buf[at + 1]])
 }
 
-/// One's-complement sum of big-endian 16-bit words (odd tail zero-padded).
-fn sum_words(data: &[u8]) -> u32 {
+/// Adds the data up as big-endian 16-bit words (an odd last byte gets padded
+/// with zero), without folding. Can't overflow a `u64`: 64 KiB is only 32K
+/// words.
+fn sum_words(data: &[u8]) -> u64 {
     let mut chunks = data.chunks_exact(2);
-    let mut sum: u32 = 0;
-    for w in &mut chunks {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([w[0], w[1]])));
-        // Fold eagerly so even 64 KiB payloads can't overflow.
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
+    let mut sum: u64 = chunks
+        .by_ref()
+        .map(|w| u64::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
     if let [last] = chunks.remainder() {
-        sum += u32::from(*last) << 8;
+        sum += u64::from(*last) << 8;
     }
     sum
 }
 
-fn fold(mut sum: u32) -> u16 {
+/// Folds the carries back in to get the 16-bit one's-complement sum.
+fn fold(mut sum: u64) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }

@@ -5,6 +5,12 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 
+use crate::icmp::Family;
+use crate::tracker;
+
+/// larping plays ping, not a flood tool.
+const MIN_INTERVAL: Duration = Duration::from_millis(10);
+
 const ABOUT: &str =
     "Send ICMP ECHO_REQUEST to network hosts. Or at least, convincingly pretend to.";
 
@@ -46,11 +52,11 @@ pub struct Cli {
     pub count: Option<u64>,
 
     /// Time between probes, e.g. `1`, `0.2`, `200ms` (minimum 10ms)
-    #[arg(short = 'i', long, value_name = "DURATION", default_value = "1", value_parser = parse_duration)]
+    #[arg(short = 'i', long, value_name = "DURATION", default_value = "1", value_parser = parse_interval)]
     pub interval: Duration,
 
     /// How long to wait for each reply before calling it lost
-    #[arg(short = 'W', long, value_name = "DURATION", default_value = "2", value_parser = parse_duration)]
+    #[arg(short = 'W', long, value_name = "DURATION", default_value = "2", value_parser = parse_timeout)]
     pub timeout: Duration,
 
     /// Stop after DURATION regardless of how many probes were sent
@@ -121,25 +127,57 @@ impl Cli {
         self.tos.or(self.dscp.map(|d| d << 2))
     }
 
-    /// Cross-field validation that clap can't express declaratively.
+    /// The address family the user asked for: -4 / -6, or whatever family
+    /// the --source address is.
+    pub fn family(&self) -> Option<Family> {
+        if self.ipv4 {
+            Some(Family::V4)
+        } else if self.ipv6 {
+            Some(Family::V6)
+        } else {
+            self.source.map(Family::of)
+        }
+    }
+
+    /// Checks that involve several flags at once, which clap can't do for us.
+    /// Runs before we touch the network.
     pub fn validate(&self) -> Result<(), String> {
-        if self.interval < Duration::from_millis(10) {
-            return Err(
-                "--interval must be at least 10ms (larping plays ping, not a flood tool)".into(),
-            );
-        }
-        if self.timeout.is_zero() {
-            return Err("--timeout must be greater than zero".into());
-        }
         if let Some(src) = self.source {
-            if self.ipv4 && src.is_ipv6() || self.ipv6 && src.is_ipv4() {
+            if self.family() != Some(Family::of(src)) {
                 return Err(format!(
                     "--source {src} doesn't match the requested address family"
                 ));
             }
         }
+        if tracker::ring_size(self.interval, self.timeout).is_none() {
+            return Err(format!(
+                "--timeout {:?} with --interval {:?} would keep more than {} probes in flight; \
+                 the 16-bit sequence space can't tell them apart",
+                self.timeout,
+                self.interval,
+                tracker::MAX_IN_FLIGHT
+            ));
+        }
         Ok(())
     }
+}
+
+fn parse_interval(s: &str) -> Result<Duration, String> {
+    let d = parse_duration(s)?;
+    if d < MIN_INTERVAL {
+        return Err(format!(
+            "must be at least {MIN_INTERVAL:?} (larping plays ping, not a flood tool)"
+        ));
+    }
+    Ok(d)
+}
+
+fn parse_timeout(s: &str) -> Result<Duration, String> {
+    let d = parse_duration(s)?;
+    if d.is_zero() {
+        return Err("must be greater than zero".into());
+    }
+    Ok(d)
 }
 
 /// Parses `1`, `0.5`, `1.5s`, `200ms`, `2m`.
@@ -189,6 +227,34 @@ mod tests {
     }
 
     #[test]
+    fn interval_and_timeout_bounds() {
+        assert!(parse_interval("10ms").is_ok());
+        assert!(parse_interval("9ms").is_err());
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("1ms").is_ok());
+    }
+
+    fn cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("larping").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn family_follows_flags_then_source() {
+        assert_eq!(cli(&["h"]).family(), None);
+        assert_eq!(cli(&["-6", "h"]).family(), Some(Family::V6));
+        assert_eq!(cli(&["-S", "10.0.0.1", "h"]).family(), Some(Family::V4));
+        assert_eq!(cli(&["-S", "::1", "h"]).family(), Some(Family::V6));
+    }
+
+    #[test]
+    fn cross_field_validation() {
+        assert!(cli(&["h"]).validate().is_ok());
+        assert!(cli(&["-4", "-S", "::1", "h"]).validate().is_err());
+        assert!(cli(&["-6", "-S", "::1", "h"]).validate().is_ok());
+        assert!(cli(&["-i", "10ms", "-W", "400s", "h"]).validate().is_err());
+    }
+
+    #[test]
     fn tos() {
         assert_eq!(parse_u8_any_radix("0xb8").unwrap(), 0xb8);
         assert_eq!(parse_u8_any_radix("184").unwrap(), 184);
@@ -197,7 +263,6 @@ mod tests {
 
     #[test]
     fn clap_definition_is_valid() {
-        use clap::CommandFactory;
-        Cli::command().debug_assert();
+        <Cli as clap::CommandFactory>::command().debug_assert();
     }
 }

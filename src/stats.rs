@@ -2,19 +2,21 @@
 
 use std::time::Duration;
 
-#[derive(Debug, Clone, Default)]
+/// All RTTs are in milliseconds. The RTT fields mean nothing until
+/// `received > 0`.
+#[derive(Debug, Default)]
 pub struct Stats {
     pub transmitted: u64,
     pub received: u64,
     pub duplicates: u64,
     pub errors: u64,
-    min: Option<Duration>,
-    max: Duration,
-    // Welford's online algorithm, in milliseconds.
+    min: f64,
+    max: f64,
+    // Welford's online algorithm.
     mean: f64,
     m2: f64,
-    // Mean absolute difference between consecutive RTTs (RFC 3550-ish jitter).
-    last_ms: Option<f64>,
+    // Jitter: mean absolute difference between consecutive RTTs.
+    last: f64,
     jitter_sum: f64,
 }
 
@@ -32,19 +34,21 @@ impl Stats {
     }
 
     pub fn on_reply(&mut self, rtt: Duration) {
-        self.received += 1;
-        self.min = Some(self.min.map_or(rtt, |m| m.min(rtt)));
-        self.max = self.max.max(rtt);
-
         let ms = rtt.as_secs_f64() * 1e3;
+        self.received += 1;
+
+        if self.received == 1 {
+            (self.min, self.max) = (ms, ms);
+        } else {
+            self.min = self.min.min(ms);
+            self.max = self.max.max(ms);
+            self.jitter_sum += (ms - self.last).abs();
+        }
+        self.last = ms;
+
         let delta = ms - self.mean;
         self.mean += delta / self.received as f64;
         self.m2 += delta * (ms - self.mean);
-
-        if let Some(prev) = self.last_ms {
-            self.jitter_sum += (ms - prev).abs();
-        }
-        self.last_ms = Some(ms);
     }
 
     /// Loss among settled probes: `in_flight` ones (sent, not yet answered
@@ -59,11 +63,13 @@ impl Stats {
     }
 
     pub fn rtt(&self) -> Option<RttSummary> {
-        let min = self.min?;
+        if self.received == 0 {
+            return None;
+        }
         Some(RttSummary {
-            min_ms: min.as_secs_f64() * 1e3,
+            min_ms: self.min,
             avg_ms: self.mean,
-            max_ms: self.max.as_secs_f64() * 1e3,
+            max_ms: self.max,
             // Population standard deviation, matching iputils' `mdev`.
             mdev_ms: (self.m2 / self.received as f64).max(0.0).sqrt(),
             jitter_ms: (self.received > 1).then(|| self.jitter_sum / (self.received - 1) as f64),
