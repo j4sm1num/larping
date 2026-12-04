@@ -3,6 +3,7 @@ name = "larping"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+license = "GPL-3.0-only"
 description = "A ping that's only pretending to be ping: fast, safe, modern ICMP echo in Rust"
 readme = "README.md"
 keywords = ["ping", "icmp", "network", "cli", "latency"]
